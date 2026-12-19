@@ -8,8 +8,26 @@ import { parseOpeningHours } from '../lib/hours';
  * OSM non fornisce valutazioni, recensioni, foto né silenziosità: l'app non le
  * inventa. Il silenzio arriva dal voto dell'utente.
  */
-const ENDPOINTS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
-const CACHE_MS = 30 * 60 * 1000;
+import curated from './curated-roma.json';
+
+/**
+ * Server Overpass pubblici e senza chiave, dalla lista ufficiale:
+ * https://wiki.openstreetmap.org/wiki/Overpass_API#Public_Overpass_API_instances
+ * Ordine: prima quelli che dichiarano di poter essere usati da qualsiasi
+ * progetto; per ultimo il server principale, la cui policy sconsiglia l'uso da
+ * parte delle app (lo usiamo solo come riserva).
+ */
+export const ENDPOINTS = [
+  { name: 'private.coffee', url: 'https://overpass.private.coffee/api/interpreter' },
+  { name: 'dresel.systems (Europa)', url: 'https://ovp.dresel.systems/api/interpreter' },
+  { name: 'VK Maps', url: 'https://maps.vk.com/osm/tools/overpass/api/interpreter' },
+  { name: 'overpass-api.de', url: 'https://overpass-api.de/api/interpreter' },
+];
+const TIMEOUT_MS = 15_000;
+const FRESH_MS = 30 * 60 * 1000;          // sotto i 30 minuti non richiediamo di nuovo
+const MAX_ZONES = 6;                       // zone tenute in archivio
+const STORE_KEY = 'nook:osm-zones';
+const LAST_OK_KEY = 'nook:osm-last-endpoint';
 
 interface OsmElement {
   type: 'node' | 'way' | 'relation';
@@ -67,71 +85,172 @@ export function toPlace(el: OsmElement): Place | null {
   };
 }
 
+/**
+ * Usiamo un riquadro (bbox) e non un cerchio "around": per i server è molto più
+ * leggero (a Roma, 3 km: ~8 s invece di oltre 30 s). Il cerchio lo applichiamo
+ * dopo, nel browser. Ogni gruppo ha il suo limite, così i tanti bar non
+ * "coprono" biblioteche e librerie.
+ * Il nome "aula/sala studio" si cerca solo tra gli `amenity`: cercarlo su tutti
+ * gli oggetti con un nome mandava i server in timeout.
+ */
 function buildQuery(c: LatLng, radiusM: number): string {
-  const a = `(around:${radiusM},${c.lat.toFixed(5)},${c.lng.toFixed(5)})`;
-  return `[out:json][timeout:25];(` +
-    `nwr["shop"="books"]["name"]${a};` +
-    `nwr["amenity"="library"]["name"]${a};` +
-    `nwr["amenity"="coworking_space"]["name"]${a};` +
-    `nwr["office"="coworking"]["name"]${a};` +
-    `nwr["name"~"(aula|sala) studio",i]${a};` +
-    `nwr["leisure"~"^(park|garden)$"]["name"]${a};` +
-    `nwr["amenity"="cafe"]["name"]${a};` +
-    `);out center tags 300;`;
+  const dLat = radiusM / 111_320;
+  const dLng = radiusM / (111_320 * Math.cos((c.lat * Math.PI) / 180));
+  const b = `(${(c.lat - dLat).toFixed(5)},${(c.lng - dLng).toFixed(5)},${(c.lat + dLat).toFixed(5)},${(c.lng + dLng).toFixed(5)})`;
+  return `[out:json][timeout:25];` +
+    `nwr["shop"="books"]["name"]${b}->.books;` +
+    `(nwr["amenity"="library"]["name"]${b};nwr["amenity"="coworking_space"]["name"]${b};nwr["amenity"="studying"]["name"]${b};` +
+    `nwr["office"="coworking"]["name"]${b};nwr["amenity"]["name"~"(aula|sala) studio",i]${b};)->.study;` +
+    `nwr["leisure"~"^(park|garden)$"]["name"]${b}->.green;` +
+    `nwr["amenity"="cafe"]["name"]${b}->.cafes;` +
+    `.books out center tags 80;.study out center tags 120;.green out center tags 80;.cafes out center tags 120;`;
 }
 
-async function runQuery(query: string, signal?: AbortSignal): Promise<OsmElement[]> {
-  let lastErr: unknown = null;
-  for (const url of ENDPOINTS) {
+/** Errore "pulito" con il motivo, per il log. */
+class OverpassError extends Error {}
+
+/** Un server ha risposto davvero? Solo JSON valido, con `elements` e senza errori nel `remark`. */
+function parseOverpass(text: string): OsmElement[] {
+  let json: { elements?: unknown; remark?: string };
+  try {
+    json = JSON.parse(text);
+  } catch {
+    const msg = /runtime error[^<\n]*/i.exec(text)?.[0] ?? text.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+    throw new OverpassError(`risposta non JSON: ${msg}`);
+  }
+  if (json.remark && /error|timed out|out of memory/i.test(json.remark)) throw new OverpassError(`remark: ${json.remark}`);
+  if (!Array.isArray(json.elements)) throw new OverpassError('JSON senza elementi');
+  return json.elements as OsmElement[];
+}
+
+function orderedEndpoints() {
+  let last: string | null = null;
+  try { last = localStorage.getItem(LAST_OK_KEY); } catch { /* */ }
+  return [...ENDPOINTS].sort((a, b) => Number(b.url === last) - Number(a.url === last));
+}
+
+export interface QueryResult { elements: OsmElement[]; endpoint: string; }
+
+async function runQuery(query: string, signal?: AbortSignal): Promise<QueryResult> {
+  const failures: string[] = [];
+  for (const ep of orderedEndpoints()) {
+    if (signal?.aborted) throw new DOMException('Annullato', 'AbortError');
+    const ctrl = new AbortController();
+    const onAbort = () => ctrl.abort();
+    signal?.addEventListener('abort', onAbort);
+    const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+    const t0 = performance.now();
     try {
-      const res = await fetch(url, {
+      const res = await fetch(ep.url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
         body: 'data=' + encodeURIComponent(query),
-        signal,
+        signal: ctrl.signal,
       });
-      if (!res.ok) throw new Error(`Il servizio OpenStreetMap ha risposto ${res.status}`);
-      const json = (await res.json()) as { elements?: OsmElement[] };
-      return json.elements ?? [];
+      const text = await res.text();
+      if (!res.ok) throw new OverpassError(`HTTP ${res.status}`);
+      const elements = parseOverpass(text);
+      const ms = Math.round(performance.now() - t0);
+      console.info(`[Nook] Overpass: ha risposto ${ep.name} (${ep.url}) in ${ms} ms, ${elements.length} elementi`);
+      try { localStorage.setItem(LAST_OK_KEY, ep.url); } catch { /* */ }
+      return { elements, endpoint: ep.name };
     } catch (e) {
-      if ((e as Error).name === 'AbortError') throw e;
-      lastErr = e;
+      if (signal?.aborted) throw new DOMException('Annullato', 'AbortError');
+      const why = ctrl.signal.aborted ? `nessuna risposta in ${TIMEOUT_MS / 1000} s` : e instanceof OverpassError ? e.message : `rete: ${(e as Error).message}`;
+      console.warn(`[Nook] Overpass: ${ep.name} non disponibile (${why}), provo il successivo`);
+      failures.push(`${ep.name}: ${why}`);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error('Servizio luoghi non raggiungibile');
+  console.warn('[Nook] Overpass: tutti i server hanno fallito', failures);
+  throw new Error('Nessun server OpenStreetMap disponibile');
 }
 
-function cacheKey(c: LatLng, r: number) {
-  return `nook:osm:${c.lat.toFixed(3)},${c.lng.toFixed(3)},${r}`;
+// ---------- Archivio delle zone già caricate (localStorage) ----------
+interface Zone { center: LatLng; radiusM: number; at: number; endpoint: string; places: Place[]; }
+
+function readZones(): Zone[] {
+  try { return JSON.parse(localStorage.getItem(STORE_KEY) ?? '[]') as Zone[]; } catch { return []; }
+}
+function writeZones(zones: Zone[]) {
+  // Se lo spazio non basta, togliamo le zone più vecchie una alla volta.
+  for (let z = zones.slice(0, MAX_ZONES); z.length; z = z.slice(0, -1)) {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(z)); return; } catch { /* spazio pieno */ }
+  }
+}
+const kmBetween = (a: LatLng, b: LatLng) => {
+  const R = 6371, dLat = ((b.lat - a.lat) * Math.PI) / 180, dLng = ((b.lng - a.lng) * Math.PI) / 180;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos((a.lat * Math.PI) / 180) * Math.cos((b.lat * Math.PI) / 180) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
+/** La zona salvata più vicina che copre ancora la posizione (entro metà del suo raggio). */
+function nearestZone(center: LatLng, radiusM: number): Zone | null {
+  let best: Zone | null = null, bestD = Infinity;
+  for (const z of readZones()) {
+    const d = kmBetween(center, z.center);
+    if (d * 1000 <= Math.max(z.radiusM, radiusM) / 2 && d < bestD) { best = z; bestD = d; }
+  }
+  return best;
 }
 
-export async function fetchNearby(center: LatLng, radiusKm: number, signal?: AbortSignal): Promise<Place[]> {
-  const radiusM = Math.round(radiusKm * 1000);
-  const key = cacheKey(center, radiusM);
-  try {
-    const hit = sessionStorage.getItem(key);
-    if (hit) {
-      const { at, places } = JSON.parse(hit) as { at: number; places: Place[] };
-      if (Date.now() - at < CACHE_MS) return places;
-    }
-  } catch { /* cache non disponibile */ }
-  const elements = await runQuery(buildQuery(center, radiusM), signal);
+function toPlaces(elements: OsmElement[]): Place[] {
   const seen = new Set<string>();
-  const places = elements.map(toPlace).filter((p): p is Place => {
+  return elements.map(toPlace).filter((p): p is Place => {
     if (!p) return false;
     const k = p.name.toLowerCase() + '|' + p.category; // evita doppioni (es. nodo + edificio)
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
   });
-  try { sessionStorage.setItem(key, JSON.stringify({ at: Date.now(), places })); } catch { /* cache piena */ }
-  return places;
+}
+
+// ---------- API usata dall'app ----------
+export type PlacesOrigin = 'live' | 'cache' | 'curated';
+export interface NearbyResult {
+  places: Place[];
+  origin: PlacesOrigin;
+  /** Quando sono stati scaricati i dati (ISO). */
+  savedAt: string;
+  endpoint: string | null;
+  /** Solo per i luoghi curati: dove si trovano. */
+  area?: string;
+}
+
+/** Selezione curata di luoghi reali di Roma (OpenStreetMap), inclusa nell'app. */
+export const CURATED = { area: curated.area, snapshot: curated.snapshot, places: toPlaces(curated.elements as unknown as OsmElement[]) };
+
+export async function fetchNearby(center: LatLng, radiusKm: number, signal?: AbortSignal, force = false): Promise<NearbyResult> {
+  const radiusM = Math.round(radiusKm * 1000);
+  const cached = nearestZone(center, radiusM);
+  if (!force && cached && cached.radiusM >= radiusM && Date.now() - cached.at < FRESH_MS) {
+    return { places: cached.places, origin: 'live', savedAt: new Date(cached.at).toISOString(), endpoint: cached.endpoint };
+  }
+  try {
+    const { elements, endpoint } = await runQuery(buildQuery(center, radiusM), signal);
+    // Dal riquadro teniamo solo ciò che sta davvero nel cerchio scelto.
+    const places = toPlaces(elements).filter((p) => kmBetween(center, p.coords) * 1000 <= radiusM);
+    const zone: Zone = { center, radiusM, at: Date.now(), endpoint, places };
+    writeZones([zone, ...readZones().filter((z) => kmBetween(z.center, center) * 1000 > radiusM / 4)]);
+    return { places, origin: 'live', savedAt: new Date(zone.at).toISOString(), endpoint };
+  } catch (e) {
+    if ((e as Error).name === 'AbortError') throw e;
+    if (cached) {
+      console.info(`[Nook] Overpass: uso i dati salvati il ${new Date(cached.at).toLocaleString('it-IT')}`);
+      return { places: cached.places, origin: 'cache', savedAt: new Date(cached.at).toISOString(), endpoint: cached.endpoint };
+    }
+    console.info('[Nook] Overpass: nessun dato salvato per questa zona, mostro la selezione curata di Roma');
+    return { places: CURATED.places, origin: 'curated', savedAt: CURATED.snapshot, endpoint: null, area: CURATED.area };
+  }
 }
 
 /** Recupera un singolo luogo dal suo id (es. dopo aver ricaricato la pagina del dettaglio). */
 export async function fetchPlaceById(id: string): Promise<Place | null> {
+  const local = [...readZones().flatMap((z) => z.places), ...CURATED.places].find((p) => p.id === id);
+  if (local) return local;
   const m = /^osm-(node|way|relation)-(\d+)$/.exec(id);
   if (!m) return null;
-  const els = await runQuery(`[out:json][timeout:15];${m[1]}(${m[2]});out center tags;`);
-  return els.length ? toPlace(els[0]) : null;
+  const { elements } = await runQuery(`[out:json][timeout:15];${m[1]}(${m[2]});out center tags;`);
+  return elements.length ? toPlace(elements[0]) : null;
 }

@@ -8,6 +8,8 @@ Funziona nel browser, su telefono e computer, e si può aggiungere alla schermat
 
 - **Vite + React + TypeScript**: il sito viene compilato in file statici nella cartella `dist`.
 - **Luoghi reali** da OpenStreetMap (Overpass API) e **ricerca di città/indirizzi** con Nominatim: gratuiti, senza chiavi.
+  - L'app prova in sequenza 4 server Overpass pubblici (15 secondi ciascuno) e scarta anche le risposte "200" che in realtà sono errori. Nella console del browser, le righe `[Nook] Overpass:` dicono quale server ha risposto.
+  - Gli ultimi risultati validi di ogni zona restano salvati: se tutti i server falliscono, l'app li mostra con la data. Se non c'è niente di salvato, mostra una selezione curata di luoghi reali di Roma (`src/data/curated-roma.json`).
 - **Mappa** con Leaflet e le mappe di OpenStreetMap: gratuita, senza chiavi.
 - **GPS** con la funzione di geolocalizzazione del browser (serve HTTPS: Netlify lo fornisce).
 - **Dati personali** (preferiti, voti, profilo, Secret Nook con foto) salvati **solo nel browser** del dispositivo (localStorage e IndexedDB). Si possono spostare su un altro dispositivo con *Profilo → Impostazioni → Gestione dei dati → Esporta / Importa*.

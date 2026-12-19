@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { LatLng, Place, Profile, QuietLevel, SecretNook, Settings } from '../lib/types';
 import { idb, readJSON, removeKey, writeJSON } from '../lib/storage';
-import { fetchNearby } from '../data/osm';
+import { fetchNearby, type PlacesOrigin } from '../data/osm';
 import { reverseLabel } from '../data/geocode';
 import { localSecretRepo as repo } from '../data/secretRepo';
 
@@ -14,7 +14,11 @@ export interface LocationState {
   status: 'idle' | 'locating' | 'ready' | 'denied' | 'error';
   error: string | null;
 }
-export interface PlacesState { status: 'idle' | 'loading' | 'ready' | 'error'; list: Place[]; error: string | null; }
+export interface PlacesState {
+  status: 'idle' | 'loading' | 'ready' | 'error'; list: Place[]; error: string | null;
+  /** live = appena scaricati; cache = salvati in passato; curated = selezione inclusa nell'app. */
+  origin: PlacesOrigin | null; savedAt: string | null; endpoint: string | null; area: string | null;
+}
 
 /** Un unico sistema di preferiti per tutta l'app: luoghi pubblici e Secret Nook. */
 export type Fav =
@@ -144,7 +148,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // ---------- Luoghi (OpenStreetMap) ----------
-  const [places, setPlaces] = useState<PlacesState>({ status: 'idle', list: [], error: null });
+  const [places, setPlaces] = useState<PlacesState>({ status: 'idle', list: [], error: null, origin: null, savedAt: null, endpoint: null, area: null });
+  const forceNext = useRef(false);
   const known = useRef(new Map<string, Place>());
   const [reloadTick, setReloadTick] = useState(0);
 
@@ -152,10 +157,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!location.coords) return;
     const ctrl = new AbortController();
     setPlaces((p) => ({ ...p, status: 'loading', error: null }));
-    fetchNearby(location.coords, settings.radiusKm, ctrl.signal)
-      .then((list) => {
-        list.forEach((p) => known.current.set(p.id, p));
-        setPlaces({ status: 'ready', list, error: null });
+    const force = forceNext.current;
+    forceNext.current = false;
+    fetchNearby(location.coords, settings.radiusKm, ctrl.signal, force)
+      .then((r) => {
+        r.places.forEach((p) => known.current.set(p.id, p));
+        setPlaces({ status: 'ready', list: r.places, error: null, origin: r.origin, savedAt: r.savedAt, endpoint: r.endpoint, area: r.area ?? null });
       })
       .catch((e: Error) => {
         if (e.name === 'AbortError') return;
@@ -165,7 +172,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [location.coords, settings.radiusKm, reloadTick]);
 
   const reloadPlaces = useCallback(() => {
-    try { Object.keys(sessionStorage).filter((k) => k.startsWith('nook:osm:')).forEach((k) => sessionStorage.removeItem(k)); } catch { /* */ }
+    forceNext.current = true;
     setReloadTick((t) => t + 1);
   }, []);
 

@@ -480,3 +480,7 @@ button.row:hover, a.row:hover { background: var(--or-tt); }
 svg { flex-shrink: 0; }
 .detail-body > .cat-tag.inline, .detail-body > .tags { justify-self: start; }
 @media (min-width: 960px) { .hero-top .logo { visibility: hidden; } .leaflet-control-zoom { margin-bottom: 24px !important; } }
+.stale { margin: 0 20px 12px; display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: 12px; background: var(--sand); color: var(--muted); font-size: 13px; line-height: 1.4; }
+.stale svg { margin-top: 1px; color: var(--or-d); }
+.stale span { flex: 1; }
+.stale button { flex: none; border: 0; background: none; padding: 0 2px; color: var(--or-d); font-weight: 700; font-size: 13px; text-decoration: underline; }

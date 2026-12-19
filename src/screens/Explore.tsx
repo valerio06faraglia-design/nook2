@@ -17,6 +17,14 @@ const QUICK: { id: QuickFilter; label: string; icon: IconName }[] = [
   { id: 'outdoor', label: 'All’aperto', icon: 'sun' },
 ];
 
+function fmtDate(iso: string | null) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return iso.length <= 10
+    ? d.toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })
+    : d.toLocaleString('it-IT', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+}
+
 export function Explore() {
   const app = useApp();
   const { location, places, settings, votes } = app;
@@ -111,9 +119,23 @@ export function Explore() {
           ))}
         </div>
         <div className="list-head">
-          <h2>{sorted.length === 1 ? '1 luogo' : `${sorted.length} luoghi`} <small>entro {settings.radiusKm} km</small></h2>
+          <h2>{sorted.length === 1 ? '1 luogo' : `${sorted.length} luoghi`} <small>{places.origin === 'curated' ? `a ${places.area}` : `entro ${settings.radiusKm} km`}</small></h2>
           {places.status === 'loading' && <span className="loading-dot" aria-label="Aggiornamento in corso" />}
         </div>
+        {places.origin === 'cache' && (
+          <p className="stale" role="status">
+            <Icon name="clock" size={16} />
+            <span>Server di OpenStreetMap non raggiungibili: dati salvati il {fmtDate(places.savedAt)}.</span>
+            <button type="button" onClick={app.reloadPlaces}>Riprova</button>
+          </p>
+        )}
+        {places.origin === 'curated' && (
+          <p className="stale" role="status">
+            <Icon name="info" size={16} />
+            <span>Server di OpenStreetMap non raggiungibili e nessun dato salvato per la tua zona: ecco una selezione curata di luoghi reali a {places.area} (dati del {fmtDate(places.savedAt)}).</span>
+            <button type="button" onClick={app.reloadPlaces}>Riprova</button>
+          </p>
+        )}
         {sorted.length === 0 ? (
           <Empty icon="search" title="Nessun luogo con questi filtri"
             text={quick.has('quiet') ? 'I luoghi “molto silenziosi” sono quelli che hai votato con 3 barre. Vota la silenziosità dalla scheda di un luogo.' : 'Prova a togliere qualche filtro o ad allargare il raggio di ricerca nelle impostazioni.'}>
@@ -129,7 +151,7 @@ export function Explore() {
             ))}
           </div>
         )}
-        <p className="source">Dati: © OpenStreetMap contributors. Valutazioni e foto non sono disponibili da questa fonte; la silenziosità è il tuo voto personale.</p>
+        <p className="source">Dati: © OpenStreetMap contributors{places.endpoint ? ` (server ${places.endpoint})` : ''}. Valutazioni e foto non sono disponibili da questa fonte; la silenziosità è il tuo voto personale.</p>
       </>
     );
   }
